@@ -55,8 +55,11 @@ class Strategy:
         self.closes = {}      # symbol -> [close, ...] in arrival order
         self.targets = {}     # symbol -> target weight of equity
         self.peak_equity = 0
-        self.orders_sent = 0
-        self.guard_bought = False
+        self.fills = 0            # filled trades reported by the harness
+        self.guard_stage = None   # None | "bought" | "sold" (lot to unwind)
+        self.guard_symbol = None
+        self.guard_qty = 0        # qty of the guard lot actually filled
+        self.guard_seq = 0
 
     def decide_targets(self, symbols):
         wash = []
@@ -88,6 +91,16 @@ class Strategy:
     def on_batch(self, state, batch):
         for bar in batch["bars"]:
             self.closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
+        # Count actual fills (rejected orders never count toward the
+        # guardrail) and record the guard lot's filled quantity.
+        for fill in batch.get("fills", []):
+            if fill.get("status") != "filled":
+                continue
+            if str(fill.get("client_id", "")).startswith("_flatten"):
+                continue
+            self.fills += 1
+            if fill.get("client_id") == "guard-lot":
+                self.guard_qty = int(fill.get("qty", 0))
         if state.warming_up:
             return []
         symbols = [s["symbol"] for s in state.hello["symbols"]]
@@ -138,20 +151,58 @@ class Strategy:
                 cash -= spend
 
         # Guardrail top-up: never finish under the minimum trade count.
-        if (not orders and state.seq >= GUARD_START_SEQ
-                and self.orders_sent < MIN_TRADE_GUARD and "SOL" in symbols):
-            holding = state.positions.get("SOL")
-            if self.guard_bought and holding and holding.qty > 0:
-                orders.append({"side": "sell", "symbol": "SOL", "qty": holding.qty,
-                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
-                self.guard_bought = False
-            elif state.cash >= GUARD_NOTIONAL:
+        # Counts filled trades only. The guard lot is $100, tracked by
+        # client_id, and only that lot is ever unwound -- never a core
+        # position. If cash or weight room cannot fund a buy (fully
+        # invested book), sell a $100 slice of the largest holding first
+        # and buy it back next bar.
+        trade_seq = state.seq - state.warmup_bars
+        if (not orders and trade_seq >= GUARD_START_SEQ
+                and self.fills < MIN_TRADE_GUARD and "SOL" in symbols):
+            if self.guard_stage == "bought":
+                holding = state.positions.get(self.guard_symbol)
+                qty = min(self.guard_qty, holding.qty) if holding else 0
+                if qty > 0:
+                    orders.append({"side": "sell", "symbol": self.guard_symbol,
+                                   "qty": qty, "client_id": "guard-unwind",
+                                   "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                self.guard_stage = None
+                self.guard_qty = 0
+            elif self.guard_stage == "sold":
+                spend = min(GUARD_NOTIONAL, state.cash)
+                if spend >= 1_000_000 and self.guard_qty > 0:
+                    orders.append({"side": "buy", "symbol": self.guard_symbol,
+                                   "notional_quote_units": int(spend),
+                                   "client_id": "guard-unwind",
+                                   "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                    self.guard_stage = None
+                    self.guard_qty = 0
+                elif self.guard_qty == 0:
+                    self.guard_stage = None  # slice sale was rejected; retry
+            elif (state.cash >= GUARD_NOTIONAL
+                    and state.weight_room("SOL") >= GUARD_NOTIONAL):
                 orders.append({"side": "buy", "symbol": "SOL",
                                "notional_quote_units": GUARD_NOTIONAL,
+                               "client_id": "guard-lot",
                                "max_slippage_bps": MAX_SLIPPAGE_BPS})
-                self.guard_bought = True
+                self.guard_stage = "bought"
+                self.guard_symbol = "SOL"
+                self.guard_qty = 0
+            else:
+                held = [(held_value[s], s) for s in symbols
+                        if held_value[s] > GUARD_NOTIONAL]
+                if held:
+                    value, symbol = max(held)
+                    holding = state.positions[symbol]
+                    qty = int(holding.qty * GUARD_NOTIONAL / value)
+                    if qty > 0:
+                        orders.append({"side": "sell", "symbol": symbol,
+                                       "qty": qty, "client_id": "guard-lot",
+                                       "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                        self.guard_stage = "sold"
+                        self.guard_symbol = symbol
+                        self.guard_qty = 0
 
-        self.orders_sent += len(orders)
         return orders[: state.hello["caps"]["max_orders_per_bar"]]
 
 
